@@ -1,0 +1,87 @@
+# MisoTTS 8B on ROCm.
+#
+# Recommended flow:
+#   1. docker compose --profile download run --rm download   # warm the weights cache (network on, no ports)
+#   2. docker compose up --build -d                          # serve HTTP on 127.0.0.1:8003
+#
+# Hardware: MisoTTS is ~8B params (~16 GB VRAM in bf16). Target a 24 GB AMD card
+# (RX 7900 XTX / gfx1100, officially ROCm-supported → no HSA override). It will
+# NOT fit a small iGPU, and it is far too slow on CPU. See README.
+#
+# Host GPU group GIDs (render/video) are injected via group_add. Defaults below
+# match this dev laptop (render=989, video=985); override in .env per host:
+#   echo "RENDER_GID=$(getent group render | cut -d: -f3)"  > .env
+#   echo "VIDEO_GID=$(getent group video | cut -d: -f3)"    >> .env
+
+x-gpu-common: &gpu-common
+  build:
+    context: .
+  # Both services share ONE built image. Without a fixed name, the profiled
+  # `download` service builds its own image that `docker compose build` skips
+  # (profiles are excluded from default commands), leaving it stale.
+  image: miso-tts:local
+  devices:
+    - /dev/kfd
+    - /dev/dri
+  group_add:
+    - "${RENDER_GID:-989}"
+    - "${VIDEO_GID:-985}"
+  ipc: host
+  security_opt:
+    - seccomp:unconfined
+  cap_drop:
+    - ALL
+  read_only: true
+  tmpfs:
+    - /tmp
+    # ~/.cache must be writable: the ROCm/HIP/MIOpen runtime kernel caches live
+    # here, and a read-only rootfs can turn those failed writes into a GPU hang.
+    # Keeping it a tmpfs preserves the read-only rootfs everywhere else.
+    - /home/appuser/.cache
+  volumes:
+    - miso-tts-models:/hf
+  environment:
+    # Unset by default (supported GPUs like gfx1100 need no override). Unsupported
+    # GPUs would set this via a local docker-compose.override.yml — see README.
+    HSA_OVERRIDE_GFX_VERSION: "${HSA_OVERRIDE_GFX_VERSION:-}"
+    MISO_DEVICE: "${MISO_DEVICE:-cuda}"
+    MISO_TTS_REPO: "${MISO_TTS_REPO:-MisoLabs/MisoTTS}"
+    MISO_SPEAKER: "${MISO_SPEAKER:-0}"
+    MISO_MAX_AUDIO_MS: "${MISO_MAX_AUDIO_MS:-60000}"
+    MIOPEN_FIND_MODE: "${MIOPEN_FIND_MODE:-2}"
+    # MIOpen writes a compiled-kernel cache + perf db; default is under $HOME,
+    # which is read-only here. Point both at the writable /tmp tmpfs.
+    MIOPEN_USER_DB_PATH: "${MIOPEN_USER_DB_PATH:-/tmp/miopen}"
+    MIOPEN_CUSTOM_CACHE_DIR: "${MIOPEN_CUSTOM_CACHE_DIR:-/tmp/miopen}"
+    # Optional: only needed if a sub-download (e.g. tokenizer) is HF-gated.
+    HF_TOKEN: "${HF_TOKEN:-}"
+
+services:
+  # The HTTP microservice. Bound to loopback only, so it is not exposed beyond
+  # this host. If the weights are already cached (via the `download` step), the
+  # serving container makes no outbound fetches in steady state.
+  miso-tts:
+    <<: *gpu-common
+    ports:
+      - "127.0.0.1:8003:8000"
+
+  # One-shot: download/refresh all weights (MisoTTS checkpoint + Mimi codec +
+  # SilentCipher watermarker + tokenizer, ~30–40 GB) into the volume, then exit.
+  # No ports published — its only outbound use is fetching from Hugging Face.
+  # Loads on CPU purely to trigger the downloads (set MISO_DOWNLOAD_DEVICE=cuda
+  # if a CPU load misbehaves). Run this once before serving.
+  download:
+    <<: *gpu-common
+    profiles: ["download"]
+    environment:
+      MISO_DOWNLOAD_DEVICE: "${MISO_DOWNLOAD_DEVICE:-cpu}"
+      MISO_TTS_REPO: "${MISO_TTS_REPO:-MisoLabs/MisoTTS}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    command: >
+      python -c "import os; from generator import load_miso_8b;
+      load_miso_8b(device=os.environ.get('MISO_DOWNLOAD_DEVICE','cpu'),
+      model_path_or_repo_id=os.environ.get('MISO_TTS_REPO','MisoLabs/MisoTTS'));
+      print('MisoTTS weights cached')"
+
+volumes:
+  miso-tts-models:
